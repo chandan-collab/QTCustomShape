@@ -15,9 +15,7 @@
 #include <QVector>
 #include <QMenu>
 #include <QFrame>
-#include <QGraphicsPathItem>
 
-// ------------------ ShapePreviewView ------------------
 class ShapePreviewView : public QGraphicsView {
     Q_OBJECT
 public:
@@ -37,9 +35,10 @@ private:
     QVector<QGraphicsTextItem*> m_edgeLabels;
 };
 
+// Forward declare
 class CustomPolygonView;
 
-// ------------------ VertexHandle ------------------
+// Vertex handle
 class VertexHandle : public QObject, public QGraphicsEllipseItem {
     Q_OBJECT
 public:
@@ -63,7 +62,7 @@ private:
     qreal m_r = 0.0;
 };
 
-// ------------------ EdgeControlHandle ------------------
+// Edge control handle
 class EdgeControlHandle : public QObject, public QGraphicsEllipseItem {
     Q_OBJECT
 public:
@@ -86,7 +85,7 @@ private:
     qreal m_r;
 };
 
-// ------------------ CustomPolygonView ------------------
+// Custom canvas
 class CustomPolygonView : public QGraphicsView {
     Q_OBJECT
 public:
@@ -97,18 +96,19 @@ public:
     int edgesCount() const { return qMax(0, m_points.size() - 1); }
     QPolygonF polygon() const { return QPolygonF(m_points); }
 
-    // Interpret scaling always stored as pixels-per-foot; we convert for meters display.
     void setPixelsPerFoot(double v) { m_pixelsPerFoot = (v > 0 ? v : m_pixelsPerFoot); viewport()->update(); }
     void setUnit(Unit u);
-    double viewScale() const { return transform().m11(); } // uniform scale (x)
+
+    // NEW: load an external polygon (image/model output), fit into canvas, build handles
+    void setPolygonFromExternal(const QVector<QPointF>& pts, bool alreadyClosed = true);
 
 public slots:
-    // Pen style UI hooks
+    // Pen style
     void setPenColor(const QColor& c);
     void setPenWidth(int w);
     void setPenStyle(Qt::PenStyle ps);
 
-    // Polygon operations
+    // Polygon ops
     void clearCanvas();
     void closePolygon();
     void undoLastVertex();
@@ -129,6 +129,10 @@ protected:
     void drawBackground(QPainter* painter, const QRectF& rect) override;
     void drawForeground(QPainter* painter, const QRectF& rect) override;
 
+public:
+    // View scale helper
+    double viewScale() const { return transform().m11(); }
+
 private slots:
     void onHandleMoved(int idx, QPointF centerPos);
     void onHandleAddRequested(int idx, QPointF centerPos);
@@ -143,10 +147,6 @@ private:
         QPointF ctrl;
         EdgeControlHandle* handle = nullptr;
     };
-    // Canvas rect in SCENE coordinates derived from fixed device rect
-            QRectF sceneCanvasRect() const {
-        return mapToScene(m_canvasRect.toRect()).boundingRect();
-    }
 
     void updatePath();
     void buildPath(QPainterPath& path) const;
@@ -156,7 +156,7 @@ private:
     void deleteVertexHandles();
 
     void rebuildEdgeHandles();
-    void deleteEdgeHandles();
+    // void deleteEdgeHandles();
 
     void ensureEdgeVector();
     void markEdgeCurved(int edgeIdx, const QPointF& ctrlPos);
@@ -172,8 +172,14 @@ private:
     double maxPixelsPerFoot() const { return 120.0; }
 
     void refreshPen();
-    double pixelsPerCurrentUnit() const; // helper for ruler ticks
-    QGraphicsPathItem* m_previewCurveItem = nullptr; // temporary curve while dragging
+    double pixelsPerCurrentUnit() const;
+    static double unitsPerFoot(Unit u);
+
+    // Fixed device-space canvas rect; convert to scene on the fly
+    QRectF sceneCanvasRect() const { return mapToScene(m_canvasRect.toRect()).boundingRect(); }
+
+    // Fit arbitrary points into the canvas scene rect with margin
+    QVector<QPointF> fitPointsToCanvas(const QVector<QPointF>& pts, double marginRatio = 0.08) const;
 
     // Scene items
     QGraphicsScene* m_scene = nullptr;
@@ -183,9 +189,10 @@ private:
     QVector<QGraphicsTextItem*> m_edgeLabels;
     QVector<VertexHandle*> m_vertexHandles;
     QVector<EdgeInfo> m_edges;
-    QGraphicsRectItem* m_canvasBorder = nullptr;
 
+    // NOTE: device-space canvas area (stays fixed on screen)
     QRectF   m_canvasRect;
+
     QShortcut* m_undoShortcut = nullptr;
     bool     m_isClosed = false;
 
@@ -193,7 +200,6 @@ private:
     double m_pixelsPerFoot = 10.0; // internal base
     Unit   m_unit = Feet;
     int    m_rulerThickness = 32;
-    static double unitsPerFoot(Unit u);  // NEW: helper, implemented in .cpp
 
     // Grid
     bool   m_showGrid = true;
@@ -209,7 +215,6 @@ private:
 
     // Edge drag
     int     m_draggingEdgeIndex = -1;
-    QPointF m_dragStartPos;
 
     // Thresholds
     double m_edgePickTolerance = 8.0;      // px

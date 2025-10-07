@@ -1,5 +1,9 @@
 #include "ShapeSelectorDialog.h"
+#include "ShapeGraphicsViews.h"
+#include "ORTDexiNedDetect.h"
+#include "OpenCVPolygonDetect.h" // your improved fill-holes version
 
+#include <QApplication>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFileDialog>
@@ -9,19 +13,114 @@
 #include <QStyleOption>
 #include <QRandomGenerator>
 #include <QRadioButton>
-#include <QSettings>
+#include <QSplitter>
+#include <QStackedWidget>
+#include <QTabBar>
+#include <QListWidget>
+#include <QGroupBox>
+#include <QComboBox>
+#include <QToolButton>
+#include <QSlider>
+#include <QButtonGroup>
+#include <QPushButton>
+#include <QDebug>
+#include <qmessagebox.h>
 
 #define GROUP_BOX_STYLE \
 "QGroupBox { font-weight:600; border:1px solid #bdbdbd; border-radius:6px; background:#f5f5f5; margin-top:20px; }" \
     "QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top center; padding:2px 10px; background:#d0d0d0; color:#202020; border:1px solid #a0a0a0; border-radius:4px;}"
 
-    // --- Tunable constants for layouts ---
-    static const int kLeftPanelMinWidth   = 260;
-static const int kLeftPanelInitial    = 320;
-static const int kStylePanelMinWidth  = 220;
-static const int kStylePanelMaxWidth  = 320;
-static const int kStylePanelDefault   = 260;
-static const int kCanvasMinWidth      = 600;
+    // ---------------- Simple image -> outer polygon fallback "model" ----------------
+    namespace {
+
+    // Grayscale conversion
+    QImage toGray(const QImage& src) {
+        return src.convertToFormat(QImage::Format_Grayscale8);
+    }
+
+    // Otsu threshold
+    int otsuThreshold(const QImage& g8) {
+        if (g8.isNull()) return 127;
+        const int w = g8.width(), h = g8.height(), stride = g8.bytesPerLine();
+        const uchar* bits = g8.bits();
+
+        quint64 hist[256] = {0};
+        for (int y=0; y<h; ++y) {
+            const uchar* row = bits + y*stride;
+            for (int x=0; x<w; ++x) hist[row[x]]++;
+        }
+        quint64 total = (quint64)w * (quint64)h;
+
+        double sum = 0.0;
+        for (int i=0; i<256; ++i) sum += i * double(hist[i]);
+
+        quint64 wB = 0; double sumB = 0.0;
+        double varMax = -1.0;
+        int thresh = 127;
+
+        for (int t=0; t<256; ++t) {
+            wB += hist[t];
+            if (wB == 0) continue;
+            quint64 wF = total - wB;
+            if (wF == 0) break;
+            sumB += t * double(hist[t]);
+            double mB = sumB / wB;
+            double mF = (sum - sumB) / wF;
+            double varBetween = double(wB) * double(wF) * (mB - mF) * (mB - mF);
+            if (varBetween > varMax) { varMax = varBetween; thresh = t; }
+        }
+        return thresh;
+    }
+
+    // Convex hull utilities
+    double cross(const QPointF& O, const QPointF& A, const QPointF& B) {
+        return (A.x()-O.x())*(B.y()-O.y()) - (A.y()-O.y())*(B.x()-O.x());
+    }
+
+    QVector<QPointF> convexHull(QVector<QPointF> pts) {
+        if (pts.size() < 3) return pts;
+        std::sort(pts.begin(), pts.end(), [](const QPointF& a, const QPointF& b){
+            if (a.x() == b.x()) return a.y() < b.y();
+            return a.x() < b.x();
+        });
+        QVector<QPointF> H; H.reserve(pts.size()*2);
+        for (const auto& p : pts) {
+            while (H.size() >= 2 && cross(H[H.size()-2], H.last(), p) <= 0) H.removeLast();
+            H.push_back(p);
+        }
+        int t = H.size()+1;
+        for (int i=pts.size()-2; i>=0; --i) {
+            const auto& p = pts[i];
+            while (H.size() >= t && cross(H[H.size()-2], H.last(), p) <= 0) H.removeLast();
+            H.push_back(p);
+        }
+        H.removeLast();
+        return H;
+    }
+
+    // Very light "outer boundary" detector: threshold + subsample + convex hull
+    QVector<QPointF> detectOuterPolygonFallback(const QImage& src) {
+        if (src.isNull()) return {};
+        QImage g = toGray(src);
+        const int thr = otsuThreshold(g);
+        const int step = qMax(4, qMin(g.width(), g.height()) / 200); // coarse grid
+        QVector<QPointF> samples; samples.reserve((g.width()/step+1)*(g.height()/step+1));
+        for (int y=0; y<g.height(); y+=step) {
+            const uchar* row = g.constScanLine(y);
+            for (int x=0; x<g.width(); x+=step) {
+                if (row[x] < thr) samples.push_back(QPointF(x,y)); // dark pixel
+            }
+        }
+        auto hull = convexHull(samples);
+        if (hull.size() < 3) {
+            hull = { {0,0}, {double(g.width()-1),0}, {double(g.width()-1), double(g.height()-1)}, {0,double(g.height()-1)} };
+        }
+        return hull;
+    }
+
+} // namespace
+
+// ---------------- ShapeSelectorDialog ----------------
 
 ShapeSelectorDialog::ShapeSelectorDialog(QWidget* parent)
     : QDialog(parent)
@@ -39,6 +138,7 @@ void ShapeSelectorDialog::buildUi() {
     topLayout->setContentsMargins(12, 12, 12, 12);
     topLayout->setSpacing(8);
 
+    // Title
     auto* title = new QLabel("Select Property Shape", this);
     title->setStyleSheet("font-size: 18px; font-weight: 600");
     auto* subtitle = new QLabel("Please select the shape of your property", this);
@@ -52,7 +152,7 @@ void ShapeSelectorDialog::buildUi() {
     m_modeTabs->setDrawBase(true);
     m_modeTabs->addTab("Standard");
     m_modeTabs->addTab("Custom");
-    m_modeTabs->addTab("AI Enabled");
+    m_modeTabs->addTab("AI Enabled"); // kept to match header; can be hidden later if you remove AI page from header
     m_modeTabs->setCurrentIndex(0);
     m_modeTabs->setStyleSheet(
         "QTabBar::tab { padding:10px 16px; border:1px solid #bdbdbd; border-bottom:none; "
@@ -63,17 +163,16 @@ void ShapeSelectorDialog::buildUi() {
     connect(m_modeTabs, &QTabBar::currentChanged, this, &ShapeSelectorDialog::onModeChanged);
     topLayout->addWidget(m_modeTabs);
 
-    // Top-level splitter (Standard uses it; your request was NOT to remove it—just keep left size stable)
+    // Top-level splitter (left list vs right content)
     m_splitter = new QSplitter(this);
     m_splitter->setOrientation(Qt::Horizontal);
-    // Prevent collapsing
     m_splitter->setCollapsible(0, false);
     m_splitter->setCollapsible(1, false);
     topLayout->addWidget(m_splitter, 1);
 
     // Left panel (Standard list)
     m_leftPanel = new QWidget(m_splitter);
-    m_leftPanel->setMinimumWidth(kLeftPanelMinWidth);
+    m_leftPanel->setMinimumWidth(260);
     auto* leftLayout = new QVBoxLayout(m_leftPanel);
     leftLayout->setContentsMargins(12, 0, 12, 12);
     leftLayout->setSpacing(8);
@@ -105,10 +204,10 @@ void ShapeSelectorDialog::buildUi() {
     connect(m_shapeList, SIGNAL(itemSelectionChanged()), this, SLOT(onShapeSelected()));
 #endif
 
-    // Right stack
+    // Right stack (page area)
     m_rightStack = new QStackedWidget(m_splitter);
 
-    // -------- Standard Page --------
+    // ---------------- Standard page ----------------
     m_standardPage = new QWidget(m_rightStack);
     {
         auto* stdLayout = new QVBoxLayout(m_standardPage);
@@ -129,30 +228,63 @@ void ShapeSelectorDialog::buildUi() {
     }
     m_rightStack->addWidget(m_standardPage);
 
-    // -------- Custom Page --------
+    // ---------------- Custom page ----------------
     m_customPage = new QWidget(m_rightStack);
     {
         auto* custLayout = new QVBoxLayout(m_customPage);
         custLayout->setContentsMargins(12, 12, 12, 12);
         custLayout->setSpacing(8);
 
+        // Toolbar
         auto* toolsBar = new QHBoxLayout();
         toolsBar->setSpacing(12);
         auto* note = new QLabel("Click to add points. Drag an edge to curve it. Double-click or click first point to close. (Ctrl+Z undo)", m_customPage);
         note->setStyleSheet("color:#333;");
 
         m_unitCombo = new QComboBox(m_customPage);
-        m_unitCombo->addItem("Feet");    // index 0
-        m_unitCombo->addItem("Meters");  // index 1
-        m_unitCombo->addItem("Yards");   // index 2
-        m_unitCombo->addItem("Inches");  // index 3
-        connect(m_unitCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &ShapeSelectorDialog::onUnitChanged);
+        m_unitCombo->addItem("Feet");   // 0
+        m_unitCombo->addItem("Meters"); // 1
+        m_unitCombo->addItem("Yards");  // 2
+        m_unitCombo->addItem("Inches"); // 3
+        connect(m_unitCombo, static_cast<void(QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
+                this, &ShapeSelectorDialog::onUnitChanged);
 
         m_styleToggleBtn = new QToolButton(m_customPage);
         m_styleToggleBtn->setText("Style ▶");
         m_styleToggleBtn->setCheckable(true);
         m_styleToggleBtn->setChecked(true);
         connect(m_styleToggleBtn, &QToolButton::clicked, this, &ShapeSelectorDialog::toggleStylePanel);
+
+        // AI Detect button (synchronous, no preview needed)
+        auto* detectBtn = new QPushButton("AI Detect...", m_customPage);
+        connect(detectBtn, &QPushButton::clicked, this, [this](){
+            const QString file = QFileDialog::getOpenFileName(
+                this, "Select Plan Image", QString(), "Images (*.png *.jpg *.jpeg *.bmp)");
+            if (file.isEmpty()) return;
+
+            QApplication::setOverrideCursor(Qt::WaitCursor);
+
+            QString model = QCoreApplication::applicationDirPath() + "/models/dexined.onnx";
+            QVector<QPointF> poly = detect::detectOuterPolygonORT(file, model);
+
+            // Fallback to OpenCV-only if ORT fails
+            if (poly.isEmpty()) {
+                qWarning() << "[AI Detect] ORT returned empty; falling back to OpenCV pipeline.";
+                poly = detect::detectOuterOpenCV(file);
+            }
+
+            QApplication::restoreOverrideCursor();
+
+            if (poly.size() >= 3 && m_customView) {
+                m_customView->setPolygonFromExternal(poly, true);
+                m_modeTabs->setCurrentIndex(1);
+            } else {
+                QMessageBox::warning(this, "Detection failed",
+                                     "Could not detect an outer boundary.\n"
+                                     "Check Application Output for [ORT] / [OpenCV] logs.\n"
+                                     "Try another image or adjust detection parameters.");
+            }
+        });
 
         m_closePolyBtn = new QPushButton("Close Polygon", m_customPage);
         m_clearBtn = new QPushButton("Clear", m_customPage);
@@ -169,24 +301,26 @@ void ShapeSelectorDialog::buildUi() {
         toolsBar->addWidget(note, 1);
         toolsBar->addWidget(new QLabel("Units:", m_customPage), 0);
         toolsBar->addWidget(m_unitCombo, 0);
+        toolsBar->addWidget(detectBtn, 0);
         toolsBar->addWidget(m_styleToggleBtn, 0);
         toolsBar->addWidget(m_closePolyBtn, 0);
         toolsBar->addWidget(m_clearBtn, 0);
-        custLayout->addLayout(toolsBar);
 
-        // Internal splitter: canvas + style panel
+        custLayout->addLayout(toolsBar, 0);
+
+        // Splitter (canvas + style pane)
         m_customSplitter = new QSplitter(Qt::Horizontal, m_customPage);
         m_customSplitter->setHandleWidth(6);
         m_customView = new CustomPolygonView(m_customSplitter);
-        m_customView->setMinimumWidth(kCanvasMinWidth);
+        m_customView->setMinimumWidth(600);
 
         // Style panel
         m_stylePanel = new QWidget(m_customSplitter);
         auto* styleLayout = new QVBoxLayout(m_stylePanel);
         styleLayout->setContentsMargins(4,4,4,4);
         styleLayout->setSpacing(8);
-        m_stylePanel->setMinimumWidth(kStylePanelMinWidth);
-        m_stylePanel->setMaximumWidth(kStylePanelMaxWidth);
+        m_stylePanel->setMinimumWidth(220);
+        m_stylePanel->setMaximumWidth(320);
 
         // Color group
         m_colorGroup = new QGroupBox("Color", m_stylePanel);
@@ -202,23 +336,16 @@ void ShapeSelectorDialog::buildUi() {
                                    "QToolButton { border:1px solid #666; background:%1; } "
                                    "QToolButton:checked { border:2px solid #005a9e; }").arg(c.name()));
             btn->setProperty("color", c);
-            if (m_colorButtons.isEmpty()) {
-                btn->setChecked(true);
-                m_currentColor = c;
-            }
+            if (m_colorButtons.isEmpty()) { btn->setChecked(true); m_currentColor = c; }
             connect(btn, &QToolButton::clicked, this, &ShapeSelectorDialog::onPenColorClicked);
             m_colorButtons.push_back(btn);
             colorLayout->addWidget(btn);
         };
-        addColor(Qt::blue);
-        addColor(Qt::red);
-        addColor(Qt::green);
-        addColor(Qt::black);
-        addColor(QColor(255,140,0));
-        colorLayout->addStretch();
+        addColor(Qt::blue); addColor(Qt::red); addColor(Qt::green); addColor(Qt::black); addColor(QColor(255,140,0));
+        colorLayout->addStretch(1);
         styleLayout->addWidget(m_colorGroup);
 
-        // Pen Style group
+        // Pen Style group (4 options only)
         m_penStyleGroup = new QGroupBox("Pen Style", m_stylePanel);
         m_penStyleGroup->setStyleSheet(GROUP_BOX_STYLE);
         auto* penStyleLayout = new QVBoxLayout(m_penStyleGroup);
@@ -228,13 +355,12 @@ void ShapeSelectorDialog::buildUi() {
 
         struct StyleInfo { QString text; Qt::PenStyle style; };
         const QList<StyleInfo> styles = {
-            {"Solid", Qt::SolidLine},
-            {"Dash",  Qt::DashLine},
-            {"Dot",   Qt::DotLine}//,
-            // {"Dash-Dot", Qt::DashDotLine},
-            // {"Dash-Dot-Dot", Qt::DashDotDotLine},
-            // {"Custom", Qt::CustomDashLine}
+            {"Solid",    Qt::SolidLine},
+            {"Dash",     Qt::DashLine},
+            {"Dot",      Qt::DotLine},
+            {"Dash-Dot", Qt::DashDotLine}
         };
+
         int id = 0;
         for (const auto& s : styles) {
             auto* rb = new QRadioButton(s.text, m_penStyleGroup);
@@ -247,7 +373,7 @@ void ShapeSelectorDialog::buildUi() {
                 this, &ShapeSelectorDialog::onPenStyleRadio);
         styleLayout->addWidget(m_penStyleGroup);
 
-        // Pen Width group
+        // Pen Width
         m_penWidthGroup = new QGroupBox("Pen Width", m_stylePanel);
         m_penWidthGroup->setStyleSheet(GROUP_BOX_STYLE);
         auto* widthLayout = new QVBoxLayout(m_penWidthGroup);
@@ -261,41 +387,13 @@ void ShapeSelectorDialog::buildUi() {
         styleLayout->addWidget(m_penWidthGroup);
         styleLayout->addStretch(1);
 
-        connect(m_penWidthSlider, &QSlider::valueChanged,
-                this, &ShapeSelectorDialog::onPenWidthChanged);
+        connect(m_penWidthSlider, &QSlider::valueChanged, this, &ShapeSelectorDialog::onPenWidthChanged);
 
-        // Add to splitter and layout
         m_customSplitter->addWidget(m_customView);
         m_customSplitter->addWidget(m_stylePanel);
         m_customSplitter->setStretchFactor(0, 1);
         m_customSplitter->setStretchFactor(1, 0);
-
-        // Initial sizes
-        m_customSplitter->setSizes({ width() - kStylePanelDefault - 60, kStylePanelDefault });
-
-        // Clamp on drag
-        connect(m_customSplitter, &QSplitter::splitterMoved,
-                this, [this](int /*pos*/, int /*index*/){
-                    auto sizes = m_customSplitter->sizes();
-                    if (sizes.size() < 2) return;
-                    int view  = sizes[0];
-                    int panel = sizes[1];
-                    bool changed = false;
-                    if (panel > 0) { // only clamp when visible
-                        if (view < kCanvasMinWidth) { view = kCanvasMinWidth; changed = true; }
-                        if (panel < kStylePanelMinWidth) { panel = kStylePanelMinWidth; changed = true; }
-                        if (panel > kStylePanelMaxWidth) { panel = kStylePanelMaxWidth; changed = true; }
-                        int total = m_customSplitter->width();
-                        if (view + panel > total) {
-                            panel = std::min(panel, total - kCanvasMinWidth);
-                            if (panel < kStylePanelMinWidth) panel = kStylePanelMinWidth;
-                            view = total - panel;
-                            changed = true;
-                        }
-                    }
-                    if (changed)
-                        m_customSplitter->setSizes({view, panel});
-                });
+        m_customSplitter->setSizes({ width() - 260 - 60, 260 });
 
         custLayout->addWidget(m_customSplitter, 1);
 
@@ -305,7 +403,7 @@ void ShapeSelectorDialog::buildUi() {
     }
     m_rightStack->addWidget(m_customPage);
 
-    // -------- AI Page --------
+    // ---------------- AI page (kept to satisfy header; can be removed if header is changed) ----------------
     m_aiPage = new QWidget(m_rightStack);
     {
         auto* aiLayoutOuter = new QVBoxLayout(m_aiPage);
@@ -330,8 +428,8 @@ void ShapeSelectorDialog::buildUi() {
         m_uploadBtn = new QPushButton("Upload", leftBox);
         m_aiClearBtn = new QPushButton("Clear", leftBox);
         aiTopBar->addStretch(1);
-        aiTopBar->addWidget(m_uploadBtn);
-        aiTopBar->addWidget(m_aiClearBtn);
+        aiTopBar->addWidget(m_uploadBtn, 0);
+        aiTopBar->addWidget(m_aiClearBtn, 0);
         leftBoxLayout->addLayout(aiTopBar);
 
         m_aiImageLabel = new QLabel(leftBox);
@@ -376,12 +474,12 @@ void ShapeSelectorDialog::buildUi() {
     footer->addWidget(cancelBtn);
     topLayout->addLayout(footer);
 
-    // Initial splitter size
+    // Splitter initial sizing
     m_splitter->setStretchFactor(0, 0);
     m_splitter->setStretchFactor(1, 1);
-    m_splitter->setSizes({ kLeftPanelInitial, width() - kLeftPanelInitial });
+    m_splitter->setSizes({ 320, width() - 320 });
 
-    // Initialize style defaults for Custom
+    // Initialize styling defaults (Custom)
     onPenStyleRadio(0);
     onPenWidthChanged(m_penWidthSlider->value());
     onPenColorClicked();
@@ -400,8 +498,7 @@ void ShapeSelectorDialog::populatePredefinedShapes() {
         "Cow's Mouth Shape (Goumukhi Shape)",
         "Lion's Mouth Shape (Simhamukhi Shape)"
     };
-    for (const auto& n : names)
-        m_shapeList->addItem(new QListWidgetItem(n));
+    for (const auto& n : names) m_shapeList->addItem(new QListWidgetItem(n));
     if (m_shapeList->count() > 0) {
         m_shapeList->setCurrentRow(0);
         onShapeSelected();
@@ -417,16 +514,16 @@ void ShapeSelectorDialog::onModeChanged(int index) {
         m_leftPanel->setVisible(true);
         m_leftLowerStack->setCurrentWidget(m_shapeGroupBox);
         m_rightStack->setCurrentWidget(m_standardPage);
-        // Restore a sane left width (keep current if already wider)
-        int leftW = std::max(kLeftPanelMinWidth, m_leftPanel->width());
-        m_splitter->setSizes({ leftW, std::max(400, width() - leftW) });
+        m_splitter->setSizes({ qMax(260, m_leftPanel->width()), width() - qMax(260, m_leftPanel->width()) });
     } else if (isCustom) {
-        // Do NOT clear existing polygon — keep user work
         m_leftPanel->setVisible(false);
         m_rightStack->setCurrentWidget(m_customPage);
+        m_splitter->setSizes({ 0, 1 });
+        // Keep existing polygon (do not clear)
     } else if (isAI) {
         m_leftPanel->setVisible(false);
         m_rightStack->setCurrentWidget(m_aiPage);
+        m_splitter->setSizes({ 0, 1 });
     }
 }
 
@@ -439,22 +536,30 @@ void ShapeSelectorDialog::onShapeSelected() {
 }
 
 QPolygonF ShapeSelectorDialog::makeShapePolygon(const QString& name) const {
-    if (name.startsWith("Rectangular"))
+    if (name.startsWith("Rectangular")) {
         return QPolygonF({ {-80,-50}, {80,-50}, {80,50}, {-80,50} });
-    if (name.startsWith("Square"))
+    }
+    if (name.startsWith("Square")) {
         return QPolygonF({ {-70,-70}, {70,-70}, {70,70}, {-70,70} });
-    if (name.startsWith("Left Parallelogram"))
+    }
+    if (name.startsWith("Left Parallelogram")) {
         return QPolygonF({ {-90,-50}, {70,-50}, {90,50}, {-70,50} });
-    if (name.startsWith("Right Parallelogram"))
+    }
+    if (name.startsWith("Right Parallelogram")) {
         return QPolygonF({ {-90,50}, {70,50}, {90,-50}, {-70,-50} });
-    if (name.startsWith("Left Rhombus"))
+    }
+    if (name.startsWith("Left Rhombus")) {
         return QPolygonF({ {0,-80}, {80,0}, {0,80}, {-80,0} });
-    if (name.startsWith("Right Rhombus"))
+    }
+    if (name.startsWith("Right Rhombus")) {
         return QPolygonF({ {0,-80}, {80,0}, {0,80}, {-80,0} });
-    if (name.startsWith("Cow's Mouth"))
+    }
+    if (name.startsWith("Cow's Mouth")) {
         return QPolygonF({ {-80,60}, {0,-60}, {80,60}, {0,30} });
-    if (name.startsWith("Lion's Mouth"))
+    }
+    if (name.startsWith("Lion's Mouth")) {
         return QPolygonF({ {-60,60}, {0,-60}, {60,60}, {20,30}, {-20,30} });
+    }
     return QPolygonF({ {-50,-50}, {50,-50}, {50,50}, {-50,50} });
 }
 
@@ -472,15 +577,17 @@ void ShapeSelectorDialog::onUploadClicked() {
         m_aiImageLabel->setText("Failed to load image.");
     }
 
-    // Demo polygon
+    // Demo polygon in AI preview (optional)
     QPolygonF aiPoly({ {-80,-60}, {40,-60}, {80,20}, {0,60}, {-80,20} });
-    m_aiShapePreview->showPolygon(aiPoly);
+    if (m_aiShapePreview) m_aiShapePreview->showPolygon(aiPoly);
 }
 
 void ShapeSelectorDialog::onAIClearClicked() {
-    m_aiImageLabel->setPixmap(QPixmap());
-    m_aiImageLabel->setText("No image uploaded.");
-    m_aiShapePreview->clear();
+    if (m_aiImageLabel) {
+        m_aiImageLabel->setPixmap(QPixmap());
+        m_aiImageLabel->setText("No image uploaded.");
+    }
+    if (m_aiShapePreview) m_aiShapePreview->clear();
 }
 
 void ShapeSelectorDialog::onClosedChanged(bool closed) {
@@ -510,51 +617,47 @@ void ShapeSelectorDialog::updateCloseButtonStyle(bool closed) {
 void ShapeSelectorDialog::onPenColorClicked() {
     auto* btn = qobject_cast<QToolButton*>(sender());
     if (!btn) {
-        if (!m_colorButtons.isEmpty())
-            btn = m_colorButtons.first();
-        else
-            return;
+        if (!m_colorButtons.isEmpty()) btn = m_colorButtons.first();
+        else return;
     }
     QColor c = btn->property("color").value<QColor>();
     if (!c.isValid()) return;
     m_currentColor = c;
-    if (m_customView)
-        m_customView->setPenColor(c);
+    if (m_customView) m_customView->setPenColor(c);
 }
 
 void ShapeSelectorDialog::onPenStyleRadio(int id) {
     if (!m_customView) return;
     Qt::PenStyle style = Qt::SolidLine;
     switch (id) {
-    case 0: style = Qt::SolidLine; break;
-    case 1: style = Qt::DashLine; break;
-    case 2: style = Qt::DotLine; break;
-    // case 3: style = Qt::DashDotLine; break;
-    // case 4: style = Qt::DashDotDotLine; break;
-    // case 5: style = Qt::CustomDashLine; style = Qt::DashLine; break; // placeholder
+    case 0: style = Qt::SolidLine;    break;
+    case 1: style = Qt::DashLine;     break;
+    case 2: style = Qt::DotLine;      break;
+    case 3: style = Qt::DashDotLine;  break;
+    default: style = Qt::SolidLine;   break;
     }
     m_customView->setPenStyle(style);
 }
 
 void ShapeSelectorDialog::onPenWidthChanged(int value) {
-    if (m_customView)
-        m_customView->setPenWidth(value);
+    if (m_customView) m_customView->setPenWidth(value);
 }
 
 void ShapeSelectorDialog::toggleStylePanel() {
     m_styleVisible = !m_styleVisible;
-    m_stylePanel->setVisible(m_styleVisible);
-    m_styleToggleBtn->setText(m_styleVisible ? "Style ▶" : "◀");
+    if (m_stylePanel) m_stylePanel->setVisible(m_styleVisible);
+    if (m_styleToggleBtn) m_styleToggleBtn->setText(m_styleVisible ? "Style ▶" : "Style ◀");
 
+    if (!m_customSplitter) return;
     int total = m_customSplitter->width();
     if (total <= 0) return;
 
     if (m_styleVisible) {
-        int panel = kStylePanelDefault;
-        panel = std::clamp(panel, kStylePanelMinWidth, kStylePanelMaxWidth);
-        int view = std::max(kCanvasMinWidth, total - panel);
+        int panel = 260;
+        panel = std::clamp(panel, 220, 320);
+        int view  = std::max(600, total - panel);
         if (view + panel > total) {
-            panel = std::min(panel, total - kCanvasMinWidth);
+            panel = std::min(panel, total - 600);
             view = total - panel;
         }
         m_customSplitter->setSizes({view, panel});
@@ -572,5 +675,4 @@ void ShapeSelectorDialog::onUnitChanged(int idx) {
     case 3: m_customView->setUnit(CustomPolygonView::Inches); break;
     default: m_customView->setUnit(CustomPolygonView::Feet);  break;
     }
-    // m_customView->setUnit(idx == 0 ? CustomPolygonView::Feet : CustomPolygonView::Meters);
 }
